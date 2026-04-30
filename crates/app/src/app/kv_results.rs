@@ -108,7 +108,9 @@ impl EasyNatsApp {
                         state
                             .fetched_values
                             .insert(entry_key.to_string(), entry_value.clone());
-                        state.search_generation = state.search_generation.wrapping_add(1);
+                        if state.search.secondary {
+                            state.search_generation = state.search_generation.wrapping_add(1);
+                        }
                         if state.value_search_pending.remove(entry_key) {
                             state.value_search_scanning = state.value_search_pending.len();
                         }
@@ -141,6 +143,9 @@ impl EasyNatsApp {
                     {
                         state.history = history.clone();
                         state.loading_history = false;
+                        if state.search.secondary {
+                            state.search_generation = state.search_generation.wrapping_add(1);
+                        }
                     }
                 }
                 true
@@ -174,6 +179,7 @@ impl EasyNatsApp {
                             state.value_search_cursor = 0;
                             state.value_search_scanning = 0;
                             state.value_search_pending.clear();
+                            state.cached_filtered = None;
                             state.search_generation = state.search_generation.wrapping_add(1);
                             state.keys_complete = false;
                             if is_put && !key.is_empty() {

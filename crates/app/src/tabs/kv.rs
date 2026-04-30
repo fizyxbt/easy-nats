@@ -8,9 +8,15 @@ use crate::tabs::guard::TabGuard;
 
 use super::common::{
     KV_VALUE_SEARCH_BATCH, SearchStatus, auto_refresh_ui, decode_base64_payload, format_bytes,
-    matches_query, render_search_row, searchable_json_payload,
+    render_search_row,
 };
 use super::types::{KvBucketState, TabAction};
+
+mod key_filter;
+use key_filter::{filtered_key_indices, visible_key_count};
+
+#[cfg(test)]
+mod tests;
 
 #[allow(clippy::too_many_arguments)]
 pub fn kv_bucket_ui(
@@ -52,6 +58,7 @@ pub fn kv_bucket_ui(
         state.fetched_values.clear();
         state.value_search_cursor = 0;
         state.value_search_scanning = 0;
+        state.cached_filtered = None;
         state.search_generation = state.search_generation.wrapping_add(1);
         backend.send(BackendCommand::ListKvKeys {
             connection_id,
@@ -137,7 +144,6 @@ fn render_key_list(
             });
         }
     });
-    let search_status = kv_search_status(state);
     let search_changed = render_search_row(
         ui,
         ("kv_search", bucket_name),
@@ -149,7 +155,9 @@ fn render_key_list(
     if search_changed {
         state.search_more_requested = false;
         state.value_search_cursor = 0;
+        state.cached_filtered = None;
     }
+    let search_status = kv_search_status(state);
     if state.search.is_active() {
         ui.horizontal_wrapped(|ui| {
             if let Some(text) = search_status.text() {
@@ -174,46 +182,91 @@ fn render_key_list(
         });
     }
 
+    let row_count = visible_key_count(state);
+    if row_count == 0 {
+        ui.label(if state.keys.is_empty() {
+            t("kv.no_keys")
+        } else {
+            t("common.search_no_matches")
+        });
+        return;
+    }
+
+    if let Some(key) = render_key_rows(ui, connection_id, bucket_name, state, row_count) {
+        select_kv_key(connection_id, bucket_name, state, backend, key);
+    }
+}
+
+fn render_key_rows(
+    ui: &mut egui::Ui,
+    connection_id: u64,
+    bucket_name: &str,
+    state: &mut KvBucketState,
+    row_count: usize,
+) -> Option<String> {
+    let mut clicked_key = None;
+    let search_active = state.search.is_active();
+    if search_active {
+        filtered_key_indices(state);
+    }
+    let filtered_rows = if search_active {
+        state
+            .cached_filtered
+            .as_ref()
+            .map(|(_, _, _, rows)| rows.as_slice())
+    } else {
+        None
+    };
+    let selected_key = state.selected_key.as_deref();
+    let keys = &state.keys;
+
     egui::ScrollArea::vertical()
         .id_salt(("kv_keys", connection_id, bucket_name))
-        .show(ui, |ui| {
-            let filtered = filtered_keys(state);
-
-            if filtered.is_empty() {
-                ui.label(t("kv.no_keys"));
-            } else {
-                for key in &filtered {
-                    if ui
-                        .selectable_label(
-                            state.selected_key.as_deref() == Some(key.as_str()),
-                            key.as_str(),
-                        )
-                        .clicked()
-                    {
-                        state.selected_key = Some(key.clone());
-                        state.show_history = false;
-                        // Clear editor state and request entry details
-                        state.entry_key.clear();
-                        state.entry_value.clear();
-                        state.entry_revision = None;
-                        state.entry_operation = None;
-                        state.entry_created = None;
-                        state.loading_entry = true;
-                        backend.send(BackendCommand::GetKvEntry {
-                            connection_id,
-                            bucket: bucket_name.to_string(),
-                            key: key.clone(),
-                        });
-                        backend.send(BackendCommand::GetKvHistory {
-                            connection_id,
-                            bucket: bucket_name.to_string(),
-                            key: key.clone(),
-                        });
-                        state.loading_history = true;
-                    }
+        .auto_shrink(false)
+        .show_rows(ui, 22.0, row_count, |ui, row_range| {
+            for row in row_range {
+                let key_index = filtered_rows.map_or(row, |rows| rows[row]);
+                let Some(key) = keys.get(key_index) else {
+                    continue;
+                };
+                if ui
+                    .selectable_label(selected_key == Some(key.as_str()), key.as_str())
+                    .clicked()
+                {
+                    clicked_key = Some(key.clone());
                 }
             }
         });
+
+    clicked_key
+}
+
+fn select_kv_key(
+    connection_id: u64,
+    bucket_name: &str,
+    state: &mut KvBucketState,
+    backend: &BackendHandle,
+    key: String,
+) {
+    state.selected_key = Some(key.clone());
+    state.show_history = false;
+    state.entry_key.clear();
+    state.entry_value.clear();
+    state.entry_revision = None;
+    state.entry_operation = None;
+    state.entry_created = None;
+    state.loading_entry = true;
+    backend.send(BackendCommand::GetKvEntry {
+        connection_id,
+        bucket: bucket_name.to_string(),
+        key: key.clone(),
+    });
+    backend.send(BackendCommand::GetKvHistory {
+        connection_id,
+        bucket: bucket_name.to_string(),
+        key,
+    });
+    state.loading_history = true;
 }
 
 fn render_kv_search_actions(
@@ -280,42 +333,15 @@ fn scan_next_kv_values(
     }
 }
 
-fn kv_search_status(state: &KvBucketState) -> SearchStatus {
+fn kv_search_status(state: &mut KvBucketState) -> SearchStatus {
     if !state.search.is_active() {
         return SearchStatus::Inactive;
     }
-    let matches = filtered_keys(state).len();
+    let matches = visible_key_count(state);
     SearchStatus::Showing {
         matches,
         capped: false,
     }
-}
-
-fn filtered_keys(state: &KvBucketState) -> Vec<String> {
-    let query = state.search.normalized_query();
-    state
-        .keys
-        .iter()
-        .filter(|key| {
-            if query.is_empty() || (!state.search.primary && !state.search.secondary) {
-                return true;
-            }
-            let key_matches = state.search.primary && matches_query(key, &query);
-            let fetched_value_matches = state.search.secondary
-                && state
-                    .fetched_values
-                    .get(key.as_str())
-                    .is_some_and(|value| matches_query(value, &query));
-            let history_matches = state.search.secondary
-                && state.selected_key.as_deref() == Some(key.as_str())
-                && state
-                    .history
-                    .iter()
-                    .any(|item| matches_query(&searchable_json_payload(item), &query));
-            key_matches || fetched_value_matches || history_matches
-        })
-        .cloned()
-        .collect()
 }
 
 fn normalized_entry_key(key: &str) -> String {
@@ -335,6 +361,7 @@ fn refresh_kv_keys(
     state.fetched_values.clear();
     state.value_search_cursor = 0;
     state.value_search_scanning = 0;
+    state.cached_filtered = None;
     state.search_generation = state.search_generation.wrapping_add(1);
     state.keys_complete = false;
     state.loading_entries = true;
@@ -623,55 +650,4 @@ fn kv_bucket_info_panel(ui: &mut egui::Ui, info: &serde_json::Value) {
                 ui.end_row();
             }
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kv_key_search_matches_loaded_keys() {
-        let mut state = KvBucketState {
-            keys: vec!["users.alice".to_string(), "orders.1".to_string()],
-            ..Default::default()
-        };
-        state.search.query = "alice".to_string();
-        state.search.primary = true;
-        state.search.secondary = false;
-
-        assert_eq!(filtered_keys(&state), vec!["users.alice".to_string()]);
-    }
-
-    #[test]
-    fn kv_value_scan_advances_in_batches() {
-        let mut state = KvBucketState {
-            keys: (0..150).map(|idx| format!("key.{idx}")).collect(),
-            ..Default::default()
-        };
-        state.value_search_cursor = 100;
-        assert_eq!(state.value_search_cursor, 100);
-        assert_eq!(state.keys.len(), 150);
-    }
-
-    #[test]
-    fn kv_value_search_uses_fetched_value_cache() {
-        let mut state = KvBucketState {
-            keys: vec!["users.alice".to_string(), "users.bob".to_string()],
-            ..Default::default()
-        };
-        state
-            .fetched_values
-            .insert("users.bob".to_string(), "balance: 42".to_string());
-        state.search.query = "42".to_string();
-        state.search.primary = false;
-        state.search.secondary = true;
-
-        assert_eq!(filtered_keys(&state), vec!["users.bob".to_string()]);
-    }
-
-    #[test]
-    fn normalized_entry_key_trims_schema_and_write_target() {
-        assert_eq!(normalized_entry_key("  orders.1  "), "orders.1");
-        assert_eq!(normalized_entry_key("\tusers.alice\n"), "users.alice");
-    }
 }

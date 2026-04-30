@@ -182,6 +182,8 @@ pub type SubscriberListRow = (usize, String, String);
 pub type CachedSubscriberRows = (u64, Option<String>, SearchCacheKey, Vec<SubscriberListRow>);
 pub type StreamListRow = (usize, String);
 pub type CachedStreamRows = (u64, SearchCacheKey, Vec<StreamListRow>);
+pub type KvKeyListRow = usize;
+pub type CachedKvKeyRows = (u64, SearchCacheKey, Option<String>, Vec<KvKeyListRow>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchCacheKey {
@@ -568,6 +570,7 @@ pub struct KvBucketState {
     pub auto_refresh: AutoRefresh,
     pub editor_proto_view: ProtoViewState,
     pub history_proto_view: ProtoViewState,
+    pub cached_filtered: Option<CachedKvKeyRows>,
 }
 
 impl Default for KvBucketState {
@@ -600,6 +603,7 @@ impl Default for KvBucketState {
             auto_refresh: AutoRefresh::default(),
             editor_proto_view: ProtoViewState::default(),
             history_proto_view: ProtoViewState::default(),
+            cached_filtered: None,
         }
     }
 }
